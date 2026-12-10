@@ -17,6 +17,7 @@ import {
 } from 'firebase/firestore';
 import {
   AlertTriangle,
+  BrainCircuit,
   CalendarPlus,
   CheckCircle2,
   ChevronDown,
@@ -35,6 +36,7 @@ import {
   Save,
   Search,
   ShieldAlert,
+  Star,
   TrendingUp,
   UserPlus,
   Users,
@@ -45,9 +47,9 @@ import {
   calculateAgeYears,
   calculateBmi,
   formatBirthDateId,
-  ICD10_CATALOG,
   INSURANCE_TYPES,
 } from '../constants/emr';
+import { useIcd10Search } from '../hooks/useIcd10Search';
 import {
   CLINIC_NAME,
   DEFAULT_CLINIC_PROFILE,
@@ -61,7 +63,7 @@ import {
   STAFF_ROLE_LABELS,
   type PancengVillage,
 } from '../constants/panceng';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   MAX_ADDRESS_DETAIL_LENGTH,
   MAX_ALLERGIES_LENGTH,
@@ -70,9 +72,11 @@ import {
   MAX_DOCTOR_DIAGNOSIS_LENGTH,
   MAX_DOCTOR_NAME_LENGTH,
   MAX_ICD10_CODE_LENGTH,
+  MAX_ICD10_DISPLAY_EN_LENGTH,
   MAX_ICD10_NAME_LENGTH,
   MAX_NIK_LENGTH,
   MAX_PATIENT_NAME_LENGTH,
+  MAX_SECONDARY_DIAGNOSES,
   MAX_SIP_NUMBER_LENGTH,
   MIN_PATIENT_NAME_LENGTH,
   type BloodType,
@@ -83,6 +87,7 @@ import {
   type PatientGender,
   type PatientRegistration,
   type RegistrationStatus,
+  type SecondaryDiagnosisItem,
   type StaffRole,
 } from '../types/queue';
 import {
@@ -103,6 +108,11 @@ import {
   syncVisitToSatusehatSandbox,
   validateNikForSatusehat,
 } from '../utils/satusehatSandbox';
+import {
+  AiDiagnosisAssistant,
+  type AiDiagnosisAnalysisResult,
+  type AiDifferentialDiagnosisItem,
+} from './AiDiagnosisAssistant';
 import { MedicalLetterModal, type MedicalLetterType } from './MedicalLetterModal';
 
 interface RekamMedisViewProps {
@@ -227,13 +237,25 @@ export function RekamMedisView({
 
   // Quick ICD-10 diagnosis add/edit inside RME
   const [quickIcdSearch, setQuickIcdSearch] = useState('');
+  const [quickIcdCategory, setQuickIcdCategory] = useState('Semua');
   const [showQuickIcdResults, setShowQuickIcdResults] = useState(false);
   const [showAddDiagPanel, setShowAddDiagPanel] = useState(false);
   const [targetVisitIdForDiag, setTargetVisitIdForDiag] = useState('');
+  const [diagPickMode, setDiagPickMode] = useState<'primary' | 'secondary'>('primary');
   const [diagIcdCode, setDiagIcdCode] = useState('');
   const [diagIcdName, setDiagIcdName] = useState('');
+  const [diagIcdDisplayEn, setDiagIcdDisplayEn] = useState('');
+  const [diagSecondaryList, setDiagSecondaryList] = useState<SecondaryDiagnosisItem[]>([]);
   const [diagClinicalNote, setDiagClinicalNote] = useState('');
   const [savingDiag, setSavingDiag] = useState(false);
+
+  // AI Clinical Diagnosis Assistant state
+  const [aiAssistantOpen, setAiAssistantOpen] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiAnalysis, setAiAnalysis] = useState<AiDiagnosisAnalysisResult | null>(null);
+  const [aiAnalyzedVisitsCount, setAiAnalyzedVisitsCount] = useState(0);
+  const [aiGeneratedAtIso, setAiGeneratedAtIso] = useState<string | null>(null);
 
   // Form states for Edit / Create Master RM
   const [formPhone, setFormPhone] = useState('');
@@ -532,10 +554,25 @@ export function RekamMedisView({
   useEffect(() => {
     setSatusehatFeedback(null);
     setShowAddDiagPanel(false);
+    setShowQuickIcdResults(false);
+    setQuickIcdSearch('');
+    setQuickIcdCategory('Semua');
+    setDiagPickMode('primary');
+    setDiagIcdCode('');
+    setDiagIcdName('');
+    setDiagIcdDisplayEn('');
+    setDiagSecondaryList([]);
+    setDiagClinicalNote('');
     setExpandedFhirVisitId(null);
     setSoapPage(1);
     setIcd10Page(1);
     setSatusehatPage(1);
+    setAiAssistantOpen(false);
+    setAiLoading(false);
+    setAiError(null);
+    setAiAnalysis(null);
+    setAiAnalyzedVisitsCount(0);
+    setAiGeneratedAtIso(null);
 
     if (!selectedPatient) {
       setVisits([]);
@@ -583,27 +620,59 @@ export function RekamMedisView({
     };
   }, [selectedPatient, mapRegistrationDoc]);
 
-  const quickIcdMatches = useMemo(() => {
-    const q = quickIcdSearch.trim().toLowerCase();
-    if (!q) return ICD10_CATALOG.slice(0, 12);
-    const tokens = q.split(/\s+/).filter(Boolean);
-    const matches = [];
-    for (const item of ICD10_CATALOG) {
-      const codeLower = item.code.toLowerCase();
-      const nameLower = item.name.toLowerCase();
-      const catLower = item.category.toLowerCase();
-      if (
-        tokens.every(
-          (t) =>
-            codeLower.includes(t) || nameLower.includes(t) || catLower.includes(t)
-        )
-      ) {
-        matches.push(item);
-        if (matches.length >= 25) break;
+  const {
+    items: quickIcdMatches,
+    totalMatches: quickIcdTotalMatches,
+    totalCatalogCount: icdCatalogTotalCount,
+    categories: icdCatalogCategories,
+    searching: quickIcdSearching,
+    isServerBacked: quickIcdServerBacked,
+    favoriteCodeSet,
+    toggleFavorite,
+    quickPickItems,
+  } = useIcd10Search({
+    query: quickIcdSearch,
+    category: quickIcdCategory,
+    limit: 30,
+    enabled: dossierTab === 'icd10' && (showQuickIcdResults || showAddDiagPanel),
+  });
+
+  const handlePickQuickIcdEntry = (entry: {
+    code: string;
+    name: string;
+    displayEn?: string;
+  }) => {
+    const cleanCode = entry.code.trim().toUpperCase().slice(0, MAX_ICD10_CODE_LENGTH);
+    const cleanName = entry.name.trim().slice(0, MAX_ICD10_NAME_LENGTH);
+    const cleanEn = (entry.displayEn || '').trim().slice(0, MAX_ICD10_DISPLAY_EN_LENGTH);
+
+    if (diagPickMode === 'secondary') {
+      if (cleanCode && cleanCode !== diagIcdCode.trim().toUpperCase()) {
+        setDiagSecondaryList((prev) => {
+          if (prev.some((row) => row.code.toUpperCase() === cleanCode)) return prev;
+          if (prev.length >= MAX_SECONDARY_DIAGNOSES) return prev;
+          return [
+            ...prev,
+            {
+              code: cleanCode,
+              name: cleanName || cleanCode,
+              ...(cleanEn ? { displayEn: cleanEn } : {}),
+            },
+          ];
+        });
       }
+      setShowQuickIcdResults(false);
+      setShowAddDiagPanel(true);
+      return;
     }
-    return matches;
-  }, [quickIcdSearch]);
+
+    setDiagIcdCode(cleanCode);
+    setDiagIcdName(cleanName);
+    setDiagIcdDisplayEn(cleanEn);
+    setDiagClinicalNote(cleanName);
+    setShowQuickIcdResults(false);
+    setShowAddDiagPanel(true);
+  };
 
   const startEditPatient = (
     patient: PatientEmrProfile,
@@ -856,23 +925,6 @@ export function RekamMedisView({
         updatedAt: serverTimestamp(),
       });
 
-      if (!selectedPatient.satusehatIhsNumber?.trim()) {
-        const emrRef = doc(db, 'patientEmrProfiles', selectedPatient.phone);
-        await updateDoc(emrRef, {
-          satusehatIhsNumber: result.ihsNumber,
-          updatedAt: serverTimestamp(),
-        });
-        const updatedProfile: PatientEmrProfile = {
-          ...selectedPatient,
-          satusehatIhsNumber: result.ihsNumber,
-          updatedAt: new Date(),
-        };
-        onEmrProfileSaved(updatedProfile);
-        setDirectoryProfiles((prev) =>
-          prev.map((p) => (p.phone === updatedProfile.phone ? updatedProfile : p))
-        );
-      }
-
       const nowDate = new Date();
       setVisits((prev) =>
         prev.map((row) =>
@@ -890,6 +942,35 @@ export function RekamMedisView({
         )
       );
 
+      if (!selectedPatient.satusehatIhsNumber?.trim()) {
+        try {
+          const emrRef = doc(db, 'patientEmrProfiles', selectedPatient.phone);
+          await updateDoc(emrRef, {
+            satusehatIhsNumber: result.ihsNumber,
+            updatedAt: serverTimestamp(),
+          });
+          const updatedProfile: PatientEmrProfile = {
+            ...selectedPatient,
+            satusehatIhsNumber: result.ihsNumber,
+            updatedAt: new Date(),
+          };
+          onEmrProfileSaved(updatedProfile);
+          setDirectoryProfiles((prev) =>
+            prev.map((p) => (p.phone === updatedProfile.phone ? updatedProfile : p))
+          );
+        } catch (emrError) {
+          try {
+            handleFirestoreError(
+              emrError,
+              OperationType.UPDATE,
+              `patientEmrProfiles/${selectedPatient.phone}`
+            );
+          } catch {
+            // Logged separately from registration update
+          }
+        }
+      }
+
       if (currentStaffUid) {
         await writeAuditLog({
           registrationId: visit.id,
@@ -898,7 +979,11 @@ export function RekamMedisView({
           rmNumber: selectedPatient.rmNumber,
           action: 'satusehat_sync',
           actorUid: currentStaffUid,
-          actorName: currentStaffName || clinicProfile.clinicName || CLINIC_NAME,
+          actorName: (
+            currentStaffName.trim() ||
+            clinicProfile.clinicName?.trim() ||
+            CLINIC_NAME
+          ).slice(0, MAX_DOCTOR_NAME_LENGTH),
           actorRole: staffRole,
           summary: `Sync SATUSEHAT Sandbox berhasil (IHS: ${result.ihsNumber}, Encounter: ${result.encounterId})`,
           changedFields: ['satusehatStatus', 'satusehatEncounterId', 'satusehatIhsNumber'],
@@ -997,19 +1082,31 @@ export function RekamMedisView({
       }
 
       if (resolvedIhs && !selectedPatient.satusehatIhsNumber?.trim()) {
-        await updateDoc(doc(db, 'patientEmrProfiles', selectedPatient.phone), {
-          satusehatIhsNumber: resolvedIhs,
-          updatedAt: serverTimestamp(),
-        });
-        const updatedProfile: PatientEmrProfile = {
-          ...selectedPatient,
-          satusehatIhsNumber: resolvedIhs,
-          updatedAt: new Date(),
-        };
-        onEmrProfileSaved(updatedProfile);
-        setDirectoryProfiles((prev) =>
-          prev.map((p) => (p.phone === updatedProfile.phone ? updatedProfile : p))
-        );
+        try {
+          await updateDoc(doc(db, 'patientEmrProfiles', selectedPatient.phone), {
+            satusehatIhsNumber: resolvedIhs,
+            updatedAt: serverTimestamp(),
+          });
+          const updatedProfile: PatientEmrProfile = {
+            ...selectedPatient,
+            satusehatIhsNumber: resolvedIhs,
+            updatedAt: new Date(),
+          };
+          onEmrProfileSaved(updatedProfile);
+          setDirectoryProfiles((prev) =>
+            prev.map((p) => (p.phone === updatedProfile.phone ? updatedProfile : p))
+          );
+        } catch (emrError) {
+          try {
+            handleFirestoreError(
+              emrError,
+              OperationType.UPDATE,
+              `patientEmrProfiles/${selectedPatient.phone}`
+            );
+          } catch {
+            // Logged separately
+          }
+        }
       }
 
       if (currentStaffUid) {
@@ -1020,7 +1117,11 @@ export function RekamMedisView({
           rmNumber: selectedPatient.rmNumber,
           action: 'satusehat_sync',
           actorUid: currentStaffUid,
-          actorName: currentStaffName || clinicProfile.clinicName || CLINIC_NAME,
+          actorName: (
+            currentStaffName.trim() ||
+            clinicProfile.clinicName?.trim() ||
+            CLINIC_NAME
+          ).slice(0, MAX_DOCTOR_NAME_LENGTH),
           actorRole: staffRole,
           summary: `Sync massal SATUSEHAT Sandbox (${syncedCount} kunjungan · IHS: ${resolvedIhs})`,
           changedFields: ['satusehatStatus', 'satusehatEncounterId', 'satusehatIhsNumber'],
@@ -1048,17 +1149,24 @@ export function RekamMedisView({
   // Permanently lock a visit's medical record (immutable in Firestore except SATUSEHAT metadata)
   const handleLockVisit = async (visit: PatientRegistration) => {
     if (!selectedPatient || !canEditEmr || visit.isLocked) return;
+    if (!currentStaffUid) {
+      setSatusehatFeedback({
+        type: 'error',
+        text: 'Sesi petugas belum siap. Silakan muat ulang halaman lalu coba lagi.',
+      });
+      return;
+    }
 
     setLockingVisitId(visit.id);
     setSatusehatFeedback(null);
-    const resolvedActorName =
-      currentStaffName.trim().slice(0, MAX_DOCTOR_NAME_LENGTH) ||
-      clinicProfile.clinicName ||
-      CLINIC_NAME;
+    const resolvedActorName = (
+      currentStaffName.trim() ||
+      clinicProfile.clinicName?.trim() ||
+      CLINIC_NAME
+    ).slice(0, MAX_DOCTOR_NAME_LENGTH);
 
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'registrations', visit.id), {
+      await updateDoc(doc(db, 'registrations', visit.id), {
         isLocked: true,
         lockedAt: serverTimestamp(),
         lockedByUid: currentStaffUid,
@@ -1066,25 +1174,9 @@ export function RekamMedisView({
         updatedAt: serverTimestamp(),
       });
 
-      if (currentStaffUid) {
-        addAuditLogToBatch(batch, {
-          registrationId: visit.id,
-          patientPhone: selectedPatient.phone,
-          patientName: selectedPatient.patientName,
-          rmNumber: selectedPatient.rmNumber,
-          action: 'lock_record',
-          actorUid: currentStaffUid,
-          actorName: resolvedActorName,
-          actorRole: staffRole,
-          summary: `Mengunci permanen RM kunjungan ${formatSessionDateShort(visit.sessionDate)} (Antrian No. ${formatQueueNumber(visit.queueNumber)})`,
-          changedFields: ['isLocked', 'lockedAt', 'lockedByUid', 'lockedByName'],
-        });
-      }
-
-      await batch.commit();
       const nowDate = new Date();
-      setVisits((prev) =>
-        prev.map((row) =>
+      setVisits((prev) => {
+        const next = prev.map((row) =>
           row.id === visit.id
             ? {
                 ...row,
@@ -1094,23 +1186,67 @@ export function RekamMedisView({
                 lockedByName: resolvedActorName,
               }
             : row
-        )
-      );
+        );
+        if (targetVisitIdForDiag === visit.id) {
+          const nextEditable = next.find((r) => !r.isLocked);
+          if (nextEditable) {
+            setTargetVisitIdForDiag(nextEditable.id);
+          }
+        }
+        return next;
+      });
+
+      await writeAuditLog({
+        registrationId: visit.id,
+        patientPhone: selectedPatient.phone,
+        patientName: selectedPatient.patientName,
+        rmNumber: selectedPatient.rmNumber,
+        action: 'lock_record',
+        actorUid: currentStaffUid,
+        actorName: resolvedActorName,
+        actorRole: staffRole,
+        summary: `Mengunci permanen RM kunjungan ${formatSessionDateShort(visit.sessionDate)} (Antrian No. ${formatQueueNumber(visit.queueNumber)})`,
+        changedFields: ['isLocked', 'lockedAt', 'lockedByUid', 'lockedByName'],
+      });
       void loadPatientAuditLogs(selectedPatient.phone);
+
       setSatusehatFeedback({
         type: 'success',
         text: `Rekam medis kunjungan ${formatSessionDateShort(visit.sessionDate)} berhasil dikunci permanen oleh ${resolvedActorName}.`,
       });
     } catch (error) {
+      let alreadyLockedBy: string | null = null;
       try {
-        handleFirestoreError(error, OperationType.UPDATE, `registrations/${visit.id}`);
+        const latestSnap = await getDoc(doc(db, 'registrations', visit.id));
+        if (latestSnap.exists()) {
+          const latest = mapRegistrationDoc(latestSnap);
+          if (latest.isLocked) {
+            alreadyLockedBy = latest.lockedByName || 'Petugas';
+            setVisits((prev) =>
+              prev.map((row) => (row.id === visit.id ? latest : row))
+            );
+          }
+        }
       } catch {
-        // Logged
+        // Ignore follow-up diagnostic read error
       }
-      setSatusehatFeedback({
-        type: 'error',
-        text: 'Gagal mengunci permanen rekam medis. Pastikan peran Anda memiliki akses.',
-      });
+
+      if (alreadyLockedBy) {
+        setSatusehatFeedback({
+          type: 'success',
+          text: `Rekam medis kunjungan ${formatSessionDateShort(visit.sessionDate)} sudah dikunci permanen sebelumnya oleh ${alreadyLockedBy}.`,
+        });
+      } else {
+        try {
+          handleFirestoreError(error, OperationType.UPDATE, `registrations/${visit.id}`);
+        } catch {
+          // Logged
+        }
+        setSatusehatFeedback({
+          type: 'error',
+          text: 'Gagal mengunci permanen rekam medis. Pastikan peran Anda memiliki akses.',
+        });
+      }
     } finally {
       setLockingVisitId(null);
     }
@@ -1120,6 +1256,13 @@ export function RekamMedisView({
   const handleSaveQuickDiagnosis = async (e: FormEvent) => {
     e.preventDefault();
     if (!canEditDiagnosis) return;
+    if (!currentStaffUid) {
+      setSatusehatFeedback({
+        type: 'error',
+        text: 'Sesi petugas belum siap. Silakan muat ulang halaman lalu coba lagi.',
+      });
+      return;
+    }
     const visit = visits.find((v) => v.id === targetVisitIdForDiag) ?? visits[0];
     if (!visit) {
       setSatusehatFeedback({
@@ -1142,6 +1285,17 @@ export function RekamMedisView({
       .toUpperCase()
       .slice(0, MAX_ICD10_CODE_LENGTH);
     const cleanName = diagIcdName.trim().slice(0, MAX_ICD10_NAME_LENGTH);
+    const cleanEn = diagIcdDisplayEn.trim().slice(0, MAX_ICD10_DISPLAY_EN_LENGTH);
+    const cleanSecondary = diagSecondaryList
+      .slice(0, MAX_SECONDARY_DIAGNOSES)
+      .map((item) => ({
+        code: item.code.trim().toUpperCase().slice(0, MAX_ICD10_CODE_LENGTH),
+        name: item.name.trim().slice(0, MAX_ICD10_NAME_LENGTH),
+        ...(item.displayEn
+          ? { displayEn: item.displayEn.trim().slice(0, MAX_ICD10_DISPLAY_EN_LENGTH) }
+          : {}),
+      }))
+      .filter((item) => item.code && item.name);
     const cleanDiag = (diagClinicalNote || cleanName)
       .trim()
       .slice(0, MAX_DOCTOR_DIAGNOSIS_LENGTH);
@@ -1154,10 +1308,11 @@ export function RekamMedisView({
       return;
     }
 
-    const resolvedDoctorName =
-      currentStaffName.trim().slice(0, MAX_DOCTOR_NAME_LENGTH) ||
-      clinicProfile.clinicName ||
-      CLINIC_NAME;
+    const resolvedDoctorName = (
+      currentStaffName.trim() ||
+      clinicProfile.clinicName?.trim() ||
+      CLINIC_NAME
+    ).slice(0, MAX_DOCTOR_NAME_LENGTH);
     const resolvedDoctorSip = currentSipNumber.trim().slice(0, MAX_SIP_NUMBER_LENGTH);
 
     setSavingDiag(true);
@@ -1166,6 +1321,8 @@ export function RekamMedisView({
       await updateDoc(doc(db, 'registrations', visit.id), {
         icd10Code: cleanCode,
         icd10Name: cleanName,
+        icd10DisplayEn: cleanEn,
+        secondaryDiagnoses: cleanSecondary,
         doctorDiagnosis: cleanDiag,
         doctorName: resolvedDoctorName,
         doctorUid: currentStaffUid,
@@ -1174,7 +1331,11 @@ export function RekamMedisView({
         updatedAt: serverTimestamp(),
       });
 
-      if (currentStaffUid && selectedPatient) {
+      if (selectedPatient) {
+        const secSummary =
+          cleanSecondary.length > 0
+            ? ` + Penyerta: ${cleanSecondary.map((s) => s.code).join(', ')}`
+            : '';
         await writeAuditLog({
           registrationId: visit.id,
           patientPhone: selectedPatient.phone,
@@ -1184,8 +1345,16 @@ export function RekamMedisView({
           actorUid: currentStaffUid,
           actorName: resolvedDoctorName,
           actorRole: staffRole,
-          summary: `Input diagnosa ICD-10: ${cleanCode ? `${cleanCode} - ` : ''}${cleanName || cleanDiag}${resolvedDoctorSip ? ` (SIP ${resolvedDoctorSip})` : ''}`,
-          changedFields: ['icd10Code', 'icd10Name', 'doctorDiagnosis', 'doctorName', ...(resolvedDoctorSip ? ['doctorSip'] : [])],
+          summary: `Input diagnosa ICD-10: ${cleanCode ? `${cleanCode} - ` : ''}${cleanName || cleanDiag}${secSummary}${resolvedDoctorSip ? ` (SIP ${resolvedDoctorSip})` : ''}`,
+          changedFields: [
+            'icd10Code',
+            'icd10Name',
+            ...(cleanEn ? ['icd10DisplayEn'] : []),
+            ...(cleanSecondary.length > 0 ? ['secondaryDiagnoses'] : []),
+            'doctorDiagnosis',
+            'doctorName',
+            ...(resolvedDoctorSip ? ['doctorSip'] : []),
+          ],
         });
         void loadPatientAuditLogs(selectedPatient.phone);
       }
@@ -1198,6 +1367,8 @@ export function RekamMedisView({
                 ...row,
                 icd10Code: cleanCode,
                 icd10Name: cleanName,
+                icd10DisplayEn: cleanEn,
+                secondaryDiagnoses: cleanSecondary,
                 doctorDiagnosis: cleanDiag,
                 doctorName: resolvedDoctorName,
                 doctorUid: currentStaffUid,
@@ -1210,27 +1381,58 @@ export function RekamMedisView({
       setShowAddDiagPanel(false);
       setDiagIcdCode('');
       setDiagIcdName('');
+      setDiagIcdDisplayEn('');
+      setDiagSecondaryList([]);
+      setDiagPickMode('primary');
       setDiagClinicalNote('');
       setQuickIcdSearch('');
       setShowQuickIcdResults(false);
       setSatusehatFeedback({
         type: 'success',
-        text: `Diagnosa ${cleanCode ? `${cleanCode} - ` : ''}${cleanName || cleanDiag} berhasil disimpan ke kunjungan ${formatSessionDateShort(visit.sessionDate)}.`,
+        text: `Diagnosa ${cleanCode ? `${cleanCode} - ` : ''}${cleanName || cleanDiag}${cleanSecondary.length > 0 ? ` (+${cleanSecondary.length} penyerta)` : ''} berhasil disimpan ke kunjungan ${formatSessionDateShort(visit.sessionDate)}.`,
       });
     } catch (error) {
+      let alreadyLocked = false;
       try {
-        handleFirestoreError(
-          error,
-          OperationType.UPDATE,
-          `registrations/${visit.id}`
-        );
+        const latestSnap = await getDoc(doc(db, 'registrations', visit.id));
+        if (latestSnap.exists()) {
+          const latest = mapRegistrationDoc(latestSnap);
+          if (latest.isLocked) {
+            alreadyLocked = true;
+            setVisits((prev) => {
+              const next = prev.map((row) => (row.id === visit.id ? latest : row));
+              const nextEditable = next.find((r) => !r.isLocked);
+              if (nextEditable) {
+                setTargetVisitIdForDiag(nextEditable.id);
+              }
+              return next;
+            });
+          }
+        }
       } catch {
-        // Logged
+        // Ignore diagnostic read failure
       }
-      setSatusehatFeedback({
-        type: 'error',
-        text: 'Gagal menyimpan diagnosa ke kunjungan. Pastikan status kunjungan dapat diubah oleh peran Anda.',
-      });
+
+      if (alreadyLocked) {
+        setSatusehatFeedback({
+          type: 'error',
+          text: `Kunjungan ${formatSessionDateShort(visit.sessionDate)} sudah dikunci permanen dan diagnosanya tidak dapat diubah lagi.`,
+        });
+      } else {
+        try {
+          handleFirestoreError(
+            error,
+            OperationType.UPDATE,
+            `registrations/${visit.id}`
+          );
+        } catch {
+          // Logged
+        }
+        setSatusehatFeedback({
+          type: 'error',
+          text: 'Gagal menyimpan diagnosa ke kunjungan. Pastikan status kunjungan dapat diubah oleh peran Anda.',
+        });
+      }
     } finally {
       setSavingDiag(false);
     }
@@ -1238,6 +1440,130 @@ export function RekamMedisView({
 
   const ageYears = calculateAgeYears(selectedPatient?.birthDate);
   const nikCheckCurrent = validateNikForSatusehat(selectedPatient?.nik);
+
+  const handleRunAiDiagnosisAnalysis = async (clinicalFocus?: string) => {
+    if (!selectedPatient || !canEditDiagnosis) return;
+    setAiAssistantOpen(true);
+
+    if (visits.length === 0) {
+      setAiLoading(false);
+      setAiAnalysis(null);
+      setAiError('Pasien ini belum memiliki riwayat kunjungan medis untuk dianalisa.');
+      return;
+    }
+
+    setAiLoading(true);
+    setAiError(null);
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        throw new Error('Sesi otentikasi petugas tidak ditemukan. Silakan login ulang.');
+      }
+
+      const resp = await fetch('/api/ai-diagnosis-analysis', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          patient: {
+            rmNumber: selectedPatient.rmNumber,
+            patientName: selectedPatient.patientName,
+            gender: selectedPatient.gender,
+            ageYears,
+            bloodType: selectedPatient.bloodType,
+            allergies: selectedPatient.allergies,
+            chronicConditions: selectedPatient.chronicConditions,
+            insuranceType: selectedPatient.insuranceType,
+          },
+          visits: visits.slice(0, 20).map((v) => ({
+            sessionDate: v.sessionDate,
+            queueNumber: v.queueNumber,
+            status: v.status,
+            complaint: v.complaint,
+            anamnesis: v.anamnesis,
+            bloodPressure: v.bloodPressure,
+            bodyTemperature: v.bodyTemperature,
+            bloodSugar: v.bloodSugar,
+            heartRate: v.heartRate,
+            respiratoryRate: v.respiratoryRate,
+            spo2: v.spo2,
+            weightKg: v.weightKg,
+            heightCm: v.heightCm,
+            examinationNote: v.examinationNote,
+            icd10Code: v.icd10Code,
+            icd10Name: v.icd10Name,
+            doctorDiagnosis: v.doctorDiagnosis,
+            medicalAction: v.medicalAction,
+            prescription: v.prescription,
+            followUpNote: v.followUpNote,
+          })),
+          clinicalFocus: clinicalFocus || '',
+        }),
+      });
+
+      const data = (await resp.json().catch(() => ({}))) as {
+        analysis?: AiDiagnosisAnalysisResult;
+        analyzedVisitsCount?: number;
+        generatedAtIso?: string;
+        error?: string;
+      };
+
+      if (!resp.ok || !data.analysis) {
+        throw new Error(
+          data.error || `Gagal menjalankan analisa AI (${resp.status}).`
+        );
+      }
+
+      setAiAnalysis(data.analysis);
+      setAiAnalyzedVisitsCount(data.analyzedVisitsCount ?? visits.length);
+      setAiGeneratedAtIso(data.generatedAtIso ?? new Date().toISOString());
+    } catch (err) {
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal terhubung ke layanan analisa AI klinis.'
+      );
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleApplyAiDiagnosis = (candidate: AiDifferentialDiagnosisItem) => {
+    if (!canEditDiagnosis) return;
+    const firstUnlocked = visits.find((v) => !v.isLocked);
+    if (firstUnlocked) {
+      setTargetVisitIdForDiag(firstUnlocked.id);
+    }
+    setDiagPickMode('primary');
+    setDiagIcdCode(
+      (candidate.icd10Code || '').trim().toUpperCase().slice(0, MAX_ICD10_CODE_LENGTH)
+    );
+    setDiagIcdName(
+      (candidate.conditionName || '').trim().slice(0, MAX_ICD10_NAME_LENGTH)
+    );
+    setDiagIcdDisplayEn(
+      (candidate.displayEn || '').trim().slice(0, MAX_ICD10_DISPLAY_EN_LENGTH)
+    );
+    setDiagSecondaryList(
+      Array.isArray(firstUnlocked?.secondaryDiagnoses)
+        ? firstUnlocked.secondaryDiagnoses.slice(0, MAX_SECONDARY_DIAGNOSES)
+        : []
+    );
+    setDiagClinicalNote(
+      (candidate.conditionName || candidate.reasoning || '')
+        .trim()
+        .slice(0, MAX_DOCTOR_DIAGNOSIS_LENGTH)
+    );
+    setDossierTab('icd10');
+    setShowQuickIcdResults(false);
+    setShowAddDiagPanel(true);
+    setSatusehatFeedback({
+      type: 'success',
+      text: `Kandidat diagnosa [${candidate.icd10Code || '—'}] ${candidate.conditionName} telah diisikan ke form Diagnosa ICD-10. Silakan tinjau dan klik Simpan Diagnosa.`,
+    });
+  };
   const syncedVisitsCount = visits.filter(
     (v) => v.satusehatStatus === 'synced'
   ).length;
@@ -1950,62 +2276,42 @@ export function RekamMedisView({
               </div>
 
               {/* Dossier Header */}
-              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs font-bold text-teal-800 bg-teal-50 border border-teal-200 px-2.5 py-0.5 rounded-md">
-                      {selectedPatient.rmNumber}
-                    </span>
-                    <span className="text-xs text-slate-500">
-                      {selectedPatient.insuranceType || 'Umum'}
-                      {selectedPatient.bpjsNumber
-                        ? ` · ${selectedPatient.bpjsNumber}`
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-[260px] flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-xs font-bold text-teal-800 bg-teal-50 border border-teal-200 px-2.5 py-0.5 rounded-md">
+                        {selectedPatient.rmNumber}
+                      </span>
+                      <span className="text-xs text-slate-500 tabular-nums">
+                        {selectedPatient.insuranceType || 'Umum'}
+                        {selectedPatient.bpjsNumber
+                          ? ` · ${selectedPatient.bpjsNumber}`
+                          : ''}
+                      </span>
+                    </div>
+                    <h4 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight leading-snug">
+                      {selectedPatient.patientName}
+                    </h4>
+                    <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                      {selectedPatient.gender}
+                      {ageYears !== null ? ` · ${ageYears} tahun` : ''}
+                      {selectedPatient.birthDate
+                        ? ` (Lahir ${formatBirthDateId(selectedPatient.birthDate)})`
                         : ''}
-                    </span>
+                      {selectedPatient.bloodType &&
+                      selectedPatient.bloodType !== '-'
+                        ? ` · Gol. Darah ${selectedPatient.bloodType}`
+                        : ''}
+                    </p>
                   </div>
-                  <h4 className="text-lg sm:text-xl lg:text-2xl font-bold text-slate-900">
-                    {selectedPatient.patientName}
-                  </h4>
-                  <p className="text-xs lg:text-sm text-slate-600">
-                    {selectedPatient.gender}
-                    {ageYears !== null ? ` · ${ageYears} tahun` : ''}
-                    {selectedPatient.birthDate
-                      ? ` (Lahir ${formatBirthDateId(selectedPatient.birthDate)})`
-                      : ''}
-                    {selectedPatient.bloodType &&
-                    selectedPatient.bloodType !== '-'
-                      ? ` · Gol. Darah ${selectedPatient.bloodType}`
-                      : ''}
-                  </p>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2 shrink-0 no-print">
-                  <button
-                    type="button"
-                    onClick={() => window.print()}
-                    className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl inline-flex items-center gap-1.5"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    <span>Cetak RM</span>
-                  </button>
-                  {visits.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setLetterModalTarget({ visit: visits[0], type: 'sick' })
-                      }
-                      className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl inline-flex items-center gap-1.5"
-                    >
-                      <FileCheck2 className="w-3.5 h-3.5 text-teal-700" />
-                      <span>Surat Sakit / Rujukan</span>
-                    </button>
-                  )}
                   {canEditEmr && (
-                    <>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0 no-print">
                       <button
                         type="button"
                         onClick={() => startEditPatient(selectedPatient, false)}
-                        className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-800 text-xs font-semibold rounded-xl inline-flex items-center gap-1.5"
+                        className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-800 text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap"
                       >
                         <Pencil className="w-3.5 h-3.5" />
                         <span>Edit Biodata</span>
@@ -2013,13 +2319,48 @@ export function RekamMedisView({
                       <button
                         type="button"
                         onClick={() => onOpenWalkInForPatient(selectedPatient)}
-                        className="min-h-[38px] px-3.5 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-1.5"
+                        className="min-h-[38px] px-3.5 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap"
                       >
                         <CalendarPlus className="w-3.5 h-3.5" />
                         <span>+ Daftarkan Antrian</span>
                       </button>
-                    </>
+                    </div>
                   )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 no-print">
+                  {canEditDiagnosis && (
+                    <button
+                      type="button"
+                      disabled={aiLoading}
+                      onClick={() => void handleRunAiDiagnosisAnalysis()}
+                      title="Analisa riwayat kunjungan & diagnosa pasien dengan asisten AI klinis"
+                      className="min-h-[36px] px-3.5 py-1.5 bg-teal-50 hover:bg-teal-100 disabled:opacity-60 border border-teal-300 text-teal-900 text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <BrainCircuit className={`w-3.5 h-3.5 text-teal-700 ${aiLoading ? 'animate-pulse' : ''}`} />
+                      <span>{aiLoading ? 'Menganalisa...' : 'AI Analisa'}</span>
+                    </button>
+                  )}
+                  {visits.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLetterModalTarget({ visit: visits[0], type: 'sick' })
+                      }
+                      className="min-h-[36px] px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <FileCheck2 className="w-3.5 h-3.5 text-teal-700" />
+                      <span>Surat Sakit / Rujukan</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="min-h-[36px] px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Cetak RM</span>
+                  </button>
                 </div>
               </div>
 
@@ -2111,6 +2452,24 @@ export function RekamMedisView({
                     'Tidak ada catatan kronis'}
                 </p>
               </div>
+
+              {canEditDiagnosis && (
+                <AiDiagnosisAssistant
+                  open={aiAssistantOpen}
+                  loading={aiLoading}
+                  error={aiError}
+                  analysis={aiAnalysis}
+                  analyzedVisitsCount={aiAnalyzedVisitsCount}
+                  generatedAtIso={aiGeneratedAtIso}
+                  patientName={selectedPatient.patientName}
+                  rmNumber={selectedPatient.rmNumber}
+                  canApplyDiagnosis={canEditDiagnosis}
+                  hasUnlockedVisit={visits.some((v) => !v.isLocked)}
+                  onRunAnalysis={(focus) => void handleRunAiDiagnosisAnalysis(focus)}
+                  onApplyDiagnosis={handleApplyAiDiagnosis}
+                  onClose={() => setAiAssistantOpen(false)}
+                />
+              )}
 
               {/* Dossier 3 Sub-Tabs (matching attached screenshot) */}
               <div className="no-print border-b border-slate-200 flex items-center gap-4 sm:gap-6 overflow-x-auto">
@@ -2212,79 +2571,212 @@ export function RekamMedisView({
                           setQuickIcdSearch(e.target.value);
                           setShowQuickIcdResults(true);
                         }}
-                        placeholder="Cari & Tambah Kode Diagnosa ICD-10 (dari 2.208 data)..."
+                        placeholder={`Cari & Tambah Kode Diagnosa ICD-10 (${icdCatalogTotalCount.toLocaleString('id-ID')} standar Kemenkes/WHO)...`}
                         className="w-full min-h-[40px] pl-9 pr-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
                       />
-                      {showQuickIcdResults && quickIcdSearch.trim() && (
-                        <div className="absolute left-0 right-0 top-11 z-20 bg-white border border-slate-200 rounded-xl shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-100">
-                          {quickIcdMatches.length === 0 ? (
-                            <div className="p-3 text-xs text-slate-500 flex items-center justify-between gap-2">
-                              <span>Tidak ada di katalog.</span>
-                              {canEditDiagnosis && (
+                      {showQuickIcdResults && (
+                        <div className="absolute left-0 right-0 top-11 z-20 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden">
+                          <div className="px-3 py-2 bg-slate-50 border-b border-slate-100 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="inline-flex rounded-lg bg-white border border-slate-200 p-0.5 text-[11px] font-semibold">
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setDiagIcdName(
-                                      quickIcdSearch
-                                        .trim()
-                                        .slice(0, MAX_ICD10_NAME_LENGTH)
-                                    );
-                                    setDiagClinicalNote(quickIcdSearch.trim());
-                                    setShowQuickIcdResults(false);
-                                    setShowAddDiagPanel(true);
-                                  }}
-                                  className="text-teal-700 font-semibold hover:underline"
+                                  onClick={() => setDiagPickMode('primary')}
+                                  className={`px-2 py-0.5 rounded-md ${
+                                    diagPickMode === 'primary'
+                                      ? 'bg-teal-700 text-white'
+                                      : 'text-slate-600 hover:text-slate-900'
+                                  }`}
                                 >
-                                  Ketik Diagnosa Manual
+                                  Diagnosa Utama
                                 </button>
-                              )}
+                                <button
+                                  type="button"
+                                  disabled={diagSecondaryList.length >= MAX_SECONDARY_DIAGNOSES}
+                                  onClick={() => setDiagPickMode('secondary')}
+                                  className={`px-2 py-0.5 rounded-md disabled:opacity-40 ${
+                                    diagPickMode === 'secondary'
+                                      ? 'bg-teal-700 text-white'
+                                      : 'text-slate-600 hover:text-slate-900'
+                                  }`}
+                                >
+                                  + Sekunder
+                                </button>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <select
+                                  aria-label="Filter bab ICD-10"
+                                  value={quickIcdCategory}
+                                  onChange={(e) => setQuickIcdCategory(e.target.value)}
+                                  className="px-2 py-1 bg-white border border-slate-200 rounded-lg text-[11px] text-slate-700"
+                                >
+                                  <option value="Semua">
+                                    Semua Bab ({icdCatalogCategories.length})
+                                  </option>
+                                  {icdCatalogCategories.map((cat) => (
+                                    <option key={cat} value={cat}>
+                                      {cat}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() => setShowQuickIcdResults(false)}
+                                  className="text-slate-400 hover:text-slate-700 p-0.5"
+                                  aria-label="Tutup hasil pencarian ICD-10"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
-                          ) : (
-                            quickIcdMatches.map((item) => (
-                              <button
-                                key={item.code}
-                                type="button"
-                                onClick={() => {
-                                  setDiagIcdCode(
-                                    item.code.slice(0, MAX_ICD10_CODE_LENGTH)
-                                  );
-                                  setDiagIcdName(
-                                    item.name.slice(0, MAX_ICD10_NAME_LENGTH)
-                                  );
-                                  setDiagClinicalNote(item.name);
-                                  setShowQuickIcdResults(false);
-                                  setShowAddDiagPanel(true);
-                                }}
-                                className="w-full px-3 py-2 text-left hover:bg-teal-50 flex items-center justify-between gap-2 text-xs"
-                              >
-                                <span className="truncate text-slate-800">
-                                  <strong className="font-mono text-teal-800 mr-1.5">
-                                    {item.code}
-                                  </strong>
-                                  {item.name}
-                                </span>
-                                <span className="text-[11px] text-slate-400 shrink-0">
-                                  {item.category}
-                                </span>
-                              </button>
-                            ))
-                          )}
+
+                            {!quickIcdSearch.trim() && quickPickItems.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {quickPickItems.slice(0, 7).map((fav) => (
+                                  <button
+                                    key={fav.code}
+                                    type="button"
+                                    onClick={() => handlePickQuickIcdEntry(fav)}
+                                    className="px-2 py-0.5 rounded-md bg-white hover:bg-teal-50 border border-slate-200 text-[11px] text-slate-700 inline-flex items-center gap-1"
+                                  >
+                                    {favoriteCodeSet.has(fav.code.toUpperCase()) && (
+                                      <Star className="w-2.5 h-2.5 text-amber-500 fill-amber-400 shrink-0" />
+                                    )}
+                                    <span className="font-mono font-semibold text-teal-800">
+                                      {fav.code}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                            <div className="flex items-center justify-between text-[11px] text-slate-500">
+                              <span>
+                                {quickIcdSearching
+                                  ? 'Mencari di master ICD-10 Kemenkes...'
+                                  : `${quickIcdTotalMatches.toLocaleString('id-ID')} hasil · ${quickIcdServerBacked ? 'Master WHO/Kemenkes' : 'Katalog lokal'} (${icdCatalogTotalCount.toLocaleString('id-ID')} kode)`}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="max-h-60 overflow-y-auto divide-y divide-slate-100">
+                            {quickIcdMatches.length === 0 ? (
+                              <div className="p-3 text-xs text-slate-500 flex items-center justify-between gap-2">
+                                <span>Tidak ada di katalog.</span>
+                                {canEditDiagnosis && quickIcdSearch.trim() && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDiagIcdName(
+                                        quickIcdSearch
+                                          .trim()
+                                          .slice(0, MAX_ICD10_NAME_LENGTH)
+                                      );
+                                      setDiagIcdDisplayEn('');
+                                      setDiagClinicalNote(quickIcdSearch.trim());
+                                      setShowQuickIcdResults(false);
+                                      setShowAddDiagPanel(true);
+                                    }}
+                                    className="text-teal-700 font-semibold hover:underline"
+                                  >
+                                    Ketik Diagnosa Manual
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              quickIcdMatches.map((item) => {
+                                const isFav = favoriteCodeSet.has(item.code.toUpperCase());
+                                return (
+                                  <div
+                                    key={item.code}
+                                    className="flex items-stretch hover:bg-teal-50/70 transition-colors"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => handlePickQuickIcdEntry(item)}
+                                      className="flex-1 min-w-0 px-3 py-2 text-left flex items-start justify-between gap-2 text-xs"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="truncate text-slate-800 font-medium">
+                                          <strong className="font-mono text-teal-800 mr-1.5">
+                                            {item.code}
+                                          </strong>
+                                          {item.name}
+                                        </div>
+                                        {item.displayEn && item.displayEn !== item.name && (
+                                          <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                                            {item.displayEn}
+                                          </div>
+                                        )}
+                                      </div>
+                                      <span className="text-[11px] text-slate-400 shrink-0 pt-0.5">
+                                        {item.category}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      aria-label={isFav ? `Hapus ${item.code} dari favorit` : `Tandai ${item.code} sebagai favorit`}
+                                      onClick={() => toggleFavorite(item)}
+                                      className="px-2.5 text-slate-300 hover:text-amber-500 flex items-center justify-center shrink-0"
+                                    >
+                                      <Star
+                                        className={`w-3.5 h-3.5 ${
+                                          isFav ? 'text-amber-500 fill-amber-400' : ''
+                                        }`}
+                                      />
+                                    </button>
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
 
                     {canEditDiagnosis && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowQuickIcdResults(false);
-                          setShowAddDiagPanel((p) => !p);
-                        }}
-                        className="min-h-[40px] px-4 py-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs font-semibold rounded-xl inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
-                      >
-                        <Plus className="w-4 h-4" />
-                        <span>Tambah Diagnosa</span>
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={aiLoading}
+                          onClick={() => void handleRunAiDiagnosisAnalysis()}
+                          className="min-h-[40px] px-3.5 py-2 bg-teal-50 hover:bg-teal-100 disabled:opacity-60 border border-teal-300 text-teal-900 text-xs font-semibold rounded-xl inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <BrainCircuit className="w-4 h-4 text-teal-700" />
+                          <span>{aiLoading ? 'Menganalisa...' : 'AI Analisa'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowQuickIcdResults(false);
+                            setShowAddDiagPanel((p) => {
+                              const nextOpen = !p;
+                              if (nextOpen) {
+                                const targetVisit =
+                                  visits.find((v) => v.id === targetVisitIdForDiag) ??
+                                  visits.find((v) => !v.isLocked) ??
+                                  visits[0];
+                                if (targetVisit && !diagIcdCode && !diagIcdName) {
+                                  setDiagIcdCode(targetVisit.icd10Code || '');
+                                  setDiagIcdName(targetVisit.icd10Name || '');
+                                  setDiagIcdDisplayEn(targetVisit.icd10DisplayEn || '');
+                                  setDiagSecondaryList(
+                                    Array.isArray(targetVisit.secondaryDiagnoses)
+                                      ? targetVisit.secondaryDiagnoses.slice(0, MAX_SECONDARY_DIAGNOSES)
+                                      : []
+                                  );
+                                  setDiagClinicalNote(targetVisit.doctorDiagnosis || '');
+                                }
+                              }
+                              return nextOpen;
+                            });
+                          }}
+                          className="min-h-[40px] px-4 py-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs font-semibold rounded-xl inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Plus className="w-4 h-4" />
+                          <span>Tambah Diagnosa</span>
+                        </button>
+                      </div>
                     )}
                   </div>
 
@@ -2296,7 +2788,7 @@ export function RekamMedisView({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <p className="text-xs font-bold text-slate-900">
-                          Input / Perbarui Diagnosa ICD-10 (Katalog atau Manual)
+                          Input / Perbarui Diagnosa ICD-10 (Standar Kemenkes / Manual)
                         </p>
                         <button
                           type="button"
@@ -2308,16 +2800,29 @@ export function RekamMedisView({
                       </div>
 
                       {visits.length > 0 ? (
-                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
                           <div className="sm:col-span-12">
                             <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                               Simpan ke Kunjungan Tanggal
                             </label>
                             <select
                               value={targetVisitIdForDiag || visits[0].id}
-                              onChange={(e) =>
-                                setTargetVisitIdForDiag(e.target.value)
-                              }
+                              onChange={(e) => {
+                                const nextId = e.target.value;
+                                setTargetVisitIdForDiag(nextId);
+                                const nextVisit = visits.find((v) => v.id === nextId);
+                                if (nextVisit) {
+                                  setDiagIcdCode(nextVisit.icd10Code || '');
+                                  setDiagIcdName(nextVisit.icd10Name || '');
+                                  setDiagIcdDisplayEn(nextVisit.icd10DisplayEn || '');
+                                  setDiagSecondaryList(
+                                    Array.isArray(nextVisit.secondaryDiagnoses)
+                                      ? nextVisit.secondaryDiagnoses.slice(0, MAX_SECONDARY_DIAGNOSES)
+                                      : []
+                                  );
+                                  setDiagClinicalNote(nextVisit.doctorDiagnosis || '');
+                                }
+                              }}
                               className="w-full min-h-[38px] px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900"
                             >
                               {visits.map((v) => (
@@ -2334,10 +2839,11 @@ export function RekamMedisView({
                               type="text"
                               maxLength={MAX_ICD10_CODE_LENGTH}
                               value={diagIcdCode}
-                              onChange={(e) =>
-                                setDiagIcdCode(e.target.value.toUpperCase())
-                              }
-                              placeholder="Kode manual (mis. I10)"
+                              onChange={(e) => {
+                                setDiagIcdCode(e.target.value.toUpperCase());
+                                setDiagIcdDisplayEn('');
+                              }}
+                              placeholder="Kode primer (mis. I10)"
                               className="w-full min-h-[38px] px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-mono text-xs font-semibold text-slate-900"
                             />
                           </div>
@@ -2347,9 +2853,70 @@ export function RekamMedisView({
                               maxLength={MAX_ICD10_NAME_LENGTH}
                               value={diagIcdName}
                               onChange={(e) => setDiagIcdName(e.target.value)}
-                              placeholder="Nama penyakit ICD-10 (bisa ketik sendiri)"
+                              placeholder="Nama penyakit ICD-10 utama (bisa ketik sendiri)"
                               className="w-full min-h-[38px] px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900"
                             />
+                          </div>
+                          {(diagIcdDisplayEn || diagIcdCode.trim().endsWith('.9')) && (
+                            <div className="sm:col-span-12 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 px-0.5">
+                              {diagIcdDisplayEn ? (
+                                <span className="truncate">
+                                  Terminologi SATUSEHAT: <em className="not-italic font-medium text-slate-700">{diagIcdDisplayEn}</em>
+                                </span>
+                              ) : (
+                                <span />
+                              )}
+                              {diagIcdCode.trim().endsWith('.9') && (
+                                <span className="text-amber-700 font-medium">
+                                  Kode umum (.9) — isi subkode spesifik bila tersedia
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <div className="sm:col-span-12 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-slate-600">
+                                Diagnosa Sekunder / Penyerta ({diagSecondaryList.length}/{MAX_SECONDARY_DIAGNOSES})
+                              </span>
+                              {diagSecondaryList.length < MAX_SECONDARY_DIAGNOSES && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDiagPickMode('secondary');
+                                    setShowQuickIcdResults(true);
+                                  }}
+                                  className="text-[11px] font-semibold text-teal-700 hover:underline inline-flex items-center gap-1"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                  <span>Cari &amp; Tambah Penyerta</span>
+                                </button>
+                              )}
+                            </div>
+                            {diagSecondaryList.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {diagSecondaryList.map((sec) => (
+                                  <span
+                                    key={sec.code}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs text-slate-800"
+                                  >
+                                    <strong className="font-mono text-teal-800">{sec.code}</strong>
+                                    <span className="max-w-[220px] truncate">{sec.name}</span>
+                                    <button
+                                      type="button"
+                                      aria-label={`Hapus diagnosa sekunder ${sec.code}`}
+                                      onClick={() =>
+                                        setDiagSecondaryList((prev) =>
+                                          prev.filter((row) => row.code !== sec.code)
+                                        )
+                                      }
+                                      className="text-slate-400 hover:text-rose-600"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                           </div>
                           <div className="sm:col-span-12">
                             <input
@@ -2403,6 +2970,9 @@ export function RekamMedisView({
                           const diagLabel = v.icd10Code
                             ? `${v.icd10Code} - ${v.icd10Name || v.doctorDiagnosis || v.complaint}`
                             : v.doctorDiagnosis || `Keluhan: ${v.complaint}`;
+                          const secList = Array.isArray(v.secondaryDiagnoses)
+                            ? v.secondaryDiagnoses
+                            : [];
 
                           const visitDoctorLabel =
                             v.doctorName?.trim() ||
@@ -2421,6 +2991,12 @@ export function RekamMedisView({
                                 <p className="font-semibold text-slate-900 truncate">
                                   {diagLabel}
                                 </p>
+                                {secList.length > 0 && (
+                                  <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                                    Penyerta:{' '}
+                                    {secList.map((s) => `${s.code} (${s.name})`).join(' · ')}
+                                  </p>
+                                )}
                                 <p className="text-[11px] text-slate-500 mt-0.5 sm:hidden">
                                   {visitDoctorLabel} ·{' '}
                                   {formatShortWibDateTime(
@@ -2746,24 +3322,35 @@ export function RekamMedisView({
                               </div>
 
                               {(v.icd10Code || v.doctorDiagnosis) && (
-                                <div>
-                                  <span className="font-bold text-teal-900">
-                                    A (Assessment):{' '}
-                                  </span>
-                                  {v.icd10Code && (
-                                    <span className="font-mono font-semibold text-teal-800 mr-1">
-                                      [{v.icd10Code}]
+                                <div className="space-y-0.5">
+                                  <div>
+                                    <span className="font-bold text-teal-900">
+                                      A (Assessment):{' '}
                                     </span>
-                                  )}
-                                  <span className="text-slate-800">
-                                    {v.doctorDiagnosis || v.icd10Name}
-                                  </span>
-                                  {visitDoctorLabel && (
-                                    <span className="text-slate-500 ml-1.5">
-                                      — Dokter: {visitDoctorLabel}
-                                      {v.doctorSip ? ` (SIP: ${v.doctorSip})` : ''}
+                                    {v.icd10Code && (
+                                      <span className="font-mono font-semibold text-teal-800 mr-1">
+                                        [{v.icd10Code}]
+                                      </span>
+                                    )}
+                                    <span className="text-slate-800">
+                                      {v.doctorDiagnosis || v.icd10Name}
                                     </span>
-                                  )}
+                                    {visitDoctorLabel && (
+                                      <span className="text-slate-500 ml-1.5">
+                                        — Dokter: {visitDoctorLabel}
+                                        {v.doctorSip ? ` (SIP: ${v.doctorSip})` : ''}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {Array.isArray(v.secondaryDiagnoses) &&
+                                    v.secondaryDiagnoses.length > 0 && (
+                                      <p className="text-slate-600">
+                                        Diagnosa Penyerta:{' '}
+                                        {v.secondaryDiagnoses
+                                          .map((s) => `[${s.code}] ${s.name}`)
+                                          .join(' · ')}
+                                      </p>
+                                    )}
                                 </div>
                               )}
 

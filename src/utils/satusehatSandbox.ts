@@ -80,10 +80,11 @@ export function buildSatusehatFhirBundle(
 
   const icdCode = (visit.icd10Code || 'Z00.0').trim();
   const icdDisplay = (
+    visit.icd10DisplayEn ||
     visit.icd10Name ||
     visit.doctorDiagnosis ||
     visit.complaint ||
-    'Pemeriksaan Kesehatan Umum'
+    'General medical examination'
   ).trim();
 
   const entries: Array<Record<string, unknown>> = [
@@ -174,6 +175,63 @@ export function buildSatusehatFhirBundle(
       },
     },
   ];
+
+  if (Array.isArray(visit.secondaryDiagnoses) && visit.secondaryDiagnoses.length > 0) {
+    visit.secondaryDiagnoses.slice(0, 5).forEach((sec, idx) => {
+      const secCode = (sec.code || '').trim();
+      if (!secCode) return;
+      const secConditionId = `${conditionId}-sec-${idx + 1}`;
+      entries.push({
+        fullUrl: `urn:uuid:${secConditionId}`,
+        resource: {
+          resourceType: 'Condition',
+          id: secConditionId,
+          clinicalStatus: {
+            coding: [
+              {
+                system:
+                  'http://terminology.hl7.org/CodeSystem/condition-clinical',
+                code: 'active',
+                display: 'Active',
+              },
+            ],
+          },
+          category: [
+            {
+              coding: [
+                {
+                  system:
+                    'http://terminology.hl7.org/CodeSystem/condition-category',
+                  code: 'encounter-diagnosis',
+                  display: 'Encounter Diagnosis',
+                },
+              ],
+            },
+          ],
+          code: {
+            coding: [
+              {
+                system: 'http://hl7.org/fhir/sid/icd-10',
+                code: secCode,
+                display: (sec.displayEn || sec.name || secCode).trim(),
+              },
+            ],
+          },
+          subject: {
+            reference: `Patient/${ihsNumber}`,
+            display: patient.patientName,
+          },
+          encounter: {
+            reference: `Encounter/${encounterId}`,
+          },
+        },
+        request: {
+          method: 'POST',
+          url: 'Condition',
+        },
+      });
+    });
+  }
 
   if (visit.bodyTemperature?.trim()) {
     const tempVal = Number.parseFloat(visit.bodyTemperature.replace(',', '.'));

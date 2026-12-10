@@ -27,6 +27,8 @@ export const MAX_HEIGHT_CM_LENGTH = 10;
 export const MAX_EXAM_NOTE_LENGTH = 500;
 export const MAX_ICD10_CODE_LENGTH = 15;
 export const MAX_ICD10_NAME_LENGTH = 150;
+export const MAX_ICD10_DISPLAY_EN_LENGTH = 180;
+export const MAX_SECONDARY_DIAGNOSES = 5;
 export const MAX_DOCTOR_DIAGNOSIS_LENGTH = 500;
 export const MAX_DOCTOR_NAME_LENGTH = 80;
 export const MAX_SIP_NUMBER_LENGTH = 60;
@@ -121,6 +123,12 @@ export interface PatientEmrProfile {
   updatedAt: Date | null;
 }
 
+export interface SecondaryDiagnosisItem {
+  code: string;
+  name: string;
+  displayEn?: string;
+}
+
 export interface PatientRegistration {
   id: string;
   sessionDate: string;
@@ -146,6 +154,8 @@ export interface PatientRegistration {
   examinedAt?: Date | null;
   icd10Code?: string;
   icd10Name?: string;
+  icd10DisplayEn?: string;
+  secondaryDiagnoses?: SecondaryDiagnosisItem[];
   doctorDiagnosis?: string;
   doctorName?: string;
   doctorUid?: string;

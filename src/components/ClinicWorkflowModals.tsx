@@ -9,9 +9,11 @@ import {
   History,
   Lock,
   Pill,
+  Plus,
   Printer,
   Save,
   Search,
+  Star,
   Stethoscope,
   X,
 } from 'lucide-react';
@@ -19,9 +21,8 @@ import type { MedicalLetterType } from './MedicalLetterModal';
 import {
   calculateAgeYears,
   calculateBmi,
-  ICD10_CATALOG,
-  ICD10_CATEGORIES,
 } from '../constants/emr';
+import { useIcd10Search } from '../hooks/useIcd10Search';
 import {
   DEFAULT_CLINIC_PROFILE,
   formatDateTimeWib,
@@ -42,17 +43,20 @@ import {
   MAX_HEART_RATE_LENGTH,
   MAX_HEIGHT_CM_LENGTH,
   MAX_ICD10_CODE_LENGTH,
+  MAX_ICD10_DISPLAY_EN_LENGTH,
   MAX_ICD10_NAME_LENGTH,
   MAX_MEDICAL_ACTION_LENGTH,
   MAX_PHARMACY_NOTE_LENGTH,
   MAX_PRESCRIPTION_LENGTH,
   MAX_RESPIRATORY_RATE_LENGTH,
+  MAX_SECONDARY_DIAGNOSES,
   MAX_SPO2_LENGTH,
   MAX_WEIGHT_KG_LENGTH,
   type ClinicProfile,
   type PatientEmrProfile,
   type PatientRegistration,
   type RegistrationStatus,
+  type SecondaryDiagnosisItem,
   type StaffRole,
 } from '../types/queue';
 
@@ -81,6 +85,8 @@ export interface NurseSavePayload {
 export interface DoctorSavePayload {
   icd10Code: string;
   icd10Name: string;
+  icd10DisplayEn?: string;
+  secondaryDiagnoses?: SecondaryDiagnosisItem[];
   doctorDiagnosis: string;
   medicalAction: string;
   prescription: string;
@@ -189,6 +195,9 @@ export function ClinicWorkflowModals({
   const [icd10Category, setIcd10Category] = useState<string>('Semua');
   const [icd10Code, setIcd10Code] = useState('');
   const [icd10Name, setIcd10Name] = useState('');
+  const [icd10DisplayEn, setIcd10DisplayEn] = useState('');
+  const [secondaryDiagnoses, setSecondaryDiagnoses] = useState<SecondaryDiagnosisItem[]>([]);
+  const [icdPickMode, setIcdPickMode] = useState<'primary' | 'secondary'>('primary');
   const [showIcdPicker, setShowIcdPicker] = useState(false);
   const [doctorDiagnosis, setDoctorDiagnosis] = useState('');
   const [medicalAction, setMedicalAction] = useState('');
@@ -222,6 +231,13 @@ export function ClinicWorkflowModals({
 
     setIcd10Code(modalTarget.icd10Code || '');
     setIcd10Name(modalTarget.icd10Name || '');
+    setIcd10DisplayEn(modalTarget.icd10DisplayEn || '');
+    setSecondaryDiagnoses(
+      Array.isArray(modalTarget.secondaryDiagnoses)
+        ? modalTarget.secondaryDiagnoses.slice(0, MAX_SECONDARY_DIAGNOSES)
+        : []
+    );
+    setIcdPickMode('primary');
     setIcd10Search('');
     setIcd10Category('Semua');
     setShowIcdPicker(false);
@@ -240,52 +256,60 @@ export function ClinicWorkflowModals({
     setPrintMode('none');
   }, [modalTarget, modalStage, emrProfile]);
 
-  const filteredIcd10 = useMemo(() => {
-    const q = icd10Search.trim().toLowerCase();
-    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
-    const pool =
-      icd10Category === 'Semua'
-        ? ICD10_CATALOG
-        : ICD10_CATALOG.filter((item) => item.category === icd10Category);
+  const {
+    items: icd10Items,
+    totalMatches: icd10TotalMatches,
+    totalCatalogCount,
+    categories: icd10Categories,
+    searching: icd10Searching,
+    isServerBacked: icd10ServerBacked,
+    favoriteCodeSet,
+    toggleFavorite,
+    quickPickItems,
+  } = useIcd10Search({
+    query: icd10Search,
+    category: icd10Category,
+    limit: 40,
+    enabled: Boolean(modalTarget && modalStage === 'doctor' && showIcdPicker),
+  });
 
-    if (tokens.length === 0) {
-      return {
-        items: pool.slice(0, 50),
-        total: pool.length,
-      };
-    }
+  const handleSelectIcd10Item = (item: {
+    code: string;
+    name: string;
+    displayEn?: string;
+  }) => {
+    const cleanCode = item.code.trim().toUpperCase().slice(0, MAX_ICD10_CODE_LENGTH);
+    const cleanName = item.name.trim().slice(0, MAX_ICD10_NAME_LENGTH);
+    const cleanEn = (item.displayEn || '').trim().slice(0, MAX_ICD10_DISPLAY_EN_LENGTH);
 
-    const exactMatches: typeof pool[number][] = [];
-    const prefixMatches: typeof pool[number][] = [];
-    const generalMatches: typeof pool[number][] = [];
-
-    for (const item of pool) {
-      const codeLower = item.code.toLowerCase();
-      const nameLower = item.name.toLowerCase();
-      const categoryLower = item.category.toLowerCase();
-      const allMatch = tokens.every(
-        (token) =>
-          codeLower.includes(token) ||
-          nameLower.includes(token) ||
-          categoryLower.includes(token)
-      );
-      if (!allMatch) continue;
-
-      if (codeLower === q) {
-        exactMatches.push(item);
-      } else if (codeLower.startsWith(q) || nameLower.startsWith(q)) {
-        prefixMatches.push(item);
-      } else {
-        generalMatches.push(item);
+    if (icdPickMode === 'secondary') {
+      if (cleanCode && cleanCode !== icd10Code.trim().toUpperCase()) {
+        setSecondaryDiagnoses((prev) => {
+          if (prev.some((row) => row.code.toUpperCase() === cleanCode)) return prev;
+          if (prev.length >= MAX_SECONDARY_DIAGNOSES) return prev;
+          return [
+            ...prev,
+            {
+              code: cleanCode,
+              name: cleanName || cleanCode,
+              ...(cleanEn ? { displayEn: cleanEn } : {}),
+            },
+          ];
+        });
       }
+      setShowIcdPicker(false);
+      setIcdPickMode('primary');
+      return;
     }
 
-    const combined = [...exactMatches, ...prefixMatches, ...generalMatches];
-    return {
-      items: combined.slice(0, 50),
-      total: combined.length,
-    };
-  }, [icd10Search, icd10Category]);
+    setIcd10Code(cleanCode);
+    setIcd10Name(cleanName);
+    setIcd10DisplayEn(cleanEn);
+    if (!doctorDiagnosis.trim()) {
+      setDoctorDiagnosis(cleanName);
+    }
+    setShowIcdPicker(false);
+  };
 
   const liveBmi = useMemo(() => calculateBmi(weightKg, heightCm), [weightKg, heightCm]);
   const patientAge = calculateAgeYears(emrProfile?.birthDate);
@@ -948,24 +972,45 @@ export function ClinicWorkflowModals({
                   )}
                 </div>
 
-                {/* Assessment: ICD-10 Picker + Manual Diagnosis */}
-                <div className="space-y-2">
+                {/* Assessment: ICD-10 Picker + Primary & Secondary Diagnoses */}
+                <div className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <label className="block text-xs font-semibold text-slate-700">
-                      Kode Diagnosa ICD-10 (A) — <span className="font-normal text-slate-500">Bisa pilih dari katalog atau ketik manual</span>
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setShowIcdPicker((p) => !p)}
-                      className="text-xs font-semibold text-teal-700 hover:underline inline-flex items-center gap-1"
-                    >
-                      <Search className="w-3.5 h-3.5" />
-                      <span>
-                        {showIcdPicker
-                          ? 'Tutup Daftar ICD-10'
-                          : `Cari Kode ICD-10 (${ICD10_CATALOG.length.toLocaleString('id-ID')} data)`}
+                      Diagnosa Utama (Primer) ICD-10 (A) —{' '}
+                      <span className="font-normal text-slate-500">
+                        Standar Kemenkes / WHO ({totalCatalogCount.toLocaleString('id-ID')} kode)
                       </span>
-                    </button>
+                    </label>
+                    <div className="flex items-center gap-3">
+                      {secondaryDiagnoses.length < MAX_SECONDARY_DIAGNOSES && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIcdPickMode('secondary');
+                            setShowIcdPicker(true);
+                          }}
+                          className="text-xs font-semibold text-slate-700 hover:text-teal-700 inline-flex items-center gap-1"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Diagnosa Penyerta</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIcdPickMode('primary');
+                          setShowIcdPicker((p) => !p);
+                        }}
+                        className="text-xs font-semibold text-teal-700 hover:underline inline-flex items-center gap-1"
+                      >
+                        <Search className="w-3.5 h-3.5" />
+                        <span>
+                          {showIcdPicker
+                            ? 'Tutup Daftar ICD-10'
+                            : `Cari Katalog (${totalCatalogCount.toLocaleString('id-ID')} kode)`}
+                        </span>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
@@ -973,8 +1018,11 @@ export function ClinicWorkflowModals({
                       type="text"
                       maxLength={MAX_ICD10_CODE_LENGTH}
                       value={icd10Code}
-                      onChange={(e) => setIcd10Code(e.target.value.toUpperCase())}
-                      placeholder="Kode manual / pilih (mis. J06.9)"
+                      onChange={(e) => {
+                        setIcd10Code(e.target.value.toUpperCase());
+                        setIcd10DisplayEn('');
+                      }}
+                      placeholder="Kode primer (mis. J06.9)"
                       className="sm:col-span-4 min-h-[42px] px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl font-mono text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
                     />
                     <input
@@ -982,19 +1030,140 @@ export function ClinicWorkflowModals({
                       maxLength={MAX_ICD10_NAME_LENGTH}
                       value={icd10Name}
                       onChange={(e) => setIcd10Name(e.target.value)}
-                      placeholder="Nama penyakit ICD-10 (ketik bebas / pilih dari katalog)"
+                      placeholder="Nama penyakit ICD-10 (pilih katalog atau ketik manual)"
                       className="sm:col-span-8 min-h-[42px] px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
                     />
                   </div>
 
+                  {(icd10DisplayEn || icd10Code.trim().endsWith('.9')) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 px-0.5">
+                      {icd10DisplayEn ? (
+                        <span className="truncate">
+                          Terminologi SATUSEHAT: <em className="not-italic text-slate-700 font-medium">{icd10DisplayEn}</em>
+                        </span>
+                      ) : (
+                        <span />
+                      )}
+                      {icd10Code.trim().endsWith('.9') && (
+                        <span className="text-amber-700 font-medium">
+                          Kode umum (.9) — pilih subkode lebih spesifik jika tersedia
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {secondaryDiagnoses.length > 0 && (
+                    <div className="space-y-1.5 pt-0.5">
+                      <p className="text-[11px] font-semibold text-slate-600">
+                        Diagnosa Sekunder / Penyerta ({secondaryDiagnoses.length}/{MAX_SECONDARY_DIAGNOSES}):
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {secondaryDiagnoses.map((sec) => (
+                          <span
+                            key={sec.code}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-xs text-slate-800"
+                          >
+                            <strong className="font-mono text-teal-800">{sec.code}</strong>
+                            <span className="max-w-[220px] truncate">{sec.name}</span>
+                            <button
+                              type="button"
+                              aria-label={`Hapus diagnosa sekunder ${sec.code}`}
+                              onClick={() =>
+                                setSecondaryDiagnoses((prev) =>
+                                  prev.filter((item) => item.code !== sec.code)
+                                )
+                              }
+                              className="text-slate-400 hover:text-rose-600"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {showIcdPicker && (
-                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-2">
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="inline-flex rounded-lg bg-white border border-slate-200 p-0.5 text-[11px] font-semibold">
+                          <button
+                            type="button"
+                            onClick={() => setIcdPickMode('primary')}
+                            className={`px-2.5 py-1 rounded-md transition-colors ${
+                              icdPickMode === 'primary'
+                                ? 'bg-teal-700 text-white'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Set Diagnosa Utama
+                          </button>
+                          <button
+                            type="button"
+                            disabled={secondaryDiagnoses.length >= MAX_SECONDARY_DIAGNOSES}
+                            onClick={() => setIcdPickMode('secondary')}
+                            className={`px-2.5 py-1 rounded-md transition-colors disabled:opacity-40 ${
+                              icdPickMode === 'secondary'
+                                ? 'bg-teal-700 text-white'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            + Tambah ke Sekunder
+                          </button>
+                        </div>
+                        <span className="text-[11px] text-slate-500">
+                          {icd10ServerBacked
+                            ? `Master WHO/Kemenkes aktif (${totalCatalogCount.toLocaleString('id-ID')} kode)`
+                            : `Katalog lokal (${totalCatalogCount.toLocaleString('id-ID')} kode)`}
+                        </span>
+                      </div>
+
+                      {/* Quick Picks: Last patient diagnosis + Favorite/Common codes */}
+                      <div className="space-y-1">
+                        <p className="text-[11px] font-semibold text-slate-600">
+                          Akses Cepat (Favorit &amp; Tersering):
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {latestPrevious?.icd10Code && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSelectIcd10Item({
+                                  code: latestPrevious.icd10Code || '',
+                                  name: latestPrevious.icd10Name || latestPrevious.doctorDiagnosis || latestPrevious.icd10Code || '',
+                                  displayEn: latestPrevious.icd10DisplayEn,
+                                })
+                              }
+                              className="px-2 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-[11px] font-semibold text-teal-900 inline-flex items-center gap-1"
+                            >
+                              <span>Riwayat:</span>
+                              <span className="font-mono">{latestPrevious.icd10Code}</span>
+                            </button>
+                          )}
+                          {quickPickItems.slice(0, 8).map((fav) => (
+                            <button
+                              key={fav.code}
+                              type="button"
+                              onClick={() => handleSelectIcd10Item(fav)}
+                              title={fav.name}
+                              className="px-2 py-1 rounded-lg bg-white hover:bg-teal-50 border border-slate-200 text-[11px] text-slate-700 inline-flex items-center gap-1"
+                            >
+                              {favoriteCodeSet.has(fav.code.toUpperCase()) && (
+                                <Star className="w-3 h-3 text-amber-500 fill-amber-400 shrink-0" />
+                              )}
+                              <span className="font-mono font-semibold text-teal-800">{fav.code}</span>
+                              <span className="max-w-[115px] truncate">{fav.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
                       <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                         <input
                           type="search"
                           value={icd10Search}
                           onChange={(e) => setIcd10Search(e.target.value)}
-                          placeholder="Cari kode / penyakit (misal: I10, DM tipe 2, demam, asma)..."
+                          placeholder="Cari kode / istilah Indonesia / Inggris (misal: I10, tipes, gastritis, essential hypertension)..."
                           className="sm:col-span-8 px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
                         />
                         <select
@@ -1003,8 +1172,8 @@ export function ClinicWorkflowModals({
                           onChange={(e) => setIcd10Category(e.target.value)}
                           className="sm:col-span-4 px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600"
                         >
-                          <option value="Semua">Semua Kategori ({ICD10_CATEGORIES.length})</option>
-                          {ICD10_CATEGORIES.map((category) => (
+                          <option value="Semua">Semua Bab ({icd10Categories.length})</option>
+                          {icd10Categories.map((category) => (
                             <option key={category} value={category}>
                               {category}
                             </option>
@@ -1014,8 +1183,9 @@ export function ClinicWorkflowModals({
 
                       <div className="flex items-center justify-between text-[11px] text-slate-500 px-0.5">
                         <span>
-                          Menampilkan {filteredIcd10.items.length} dari{' '}
-                          {filteredIcd10.total.toLocaleString('id-ID')} data ICD-10
+                          {icd10Searching
+                            ? 'Mencari di master ICD-10...'
+                            : `Menampilkan ${icd10Items.length} dari ${icd10TotalMatches.toLocaleString('id-ID')} hasil (${totalCatalogCount.toLocaleString('id-ID')} total kode)`}
                         </span>
                         {(icd10Search || icd10Category !== 'Semua') && (
                           <button
@@ -1031,8 +1201,8 @@ export function ClinicWorkflowModals({
                         )}
                       </div>
 
-                      <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 bg-white border border-slate-200 rounded-lg">
-                        {filteredIcd10.items.length === 0 ? (
+                      <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 bg-white border border-slate-200 rounded-lg">
+                        {icd10Items.length === 0 ? (
                           <div className="p-3 space-y-2">
                             <p className="text-xs text-slate-500">
                               Tidak ditemukan di katalog. Dokter tetap bebas menulis kode &amp; diagnosa secara manual di kolom atas.
@@ -1045,6 +1215,7 @@ export function ClinicWorkflowModals({
                                   const looksLikeCode = /^[A-Za-z][0-9]{2}(\.[0-9A-Za-z]{1,4})?$/.test(raw);
                                   if (looksLikeCode) {
                                     setIcd10Code(raw.toUpperCase().slice(0, MAX_ICD10_CODE_LENGTH));
+                                    setIcd10DisplayEn('');
                                   } else {
                                     const trimmedName = raw.slice(0, MAX_ICD10_NAME_LENGTH);
                                     setIcd10Name(trimmedName);
@@ -1061,31 +1232,50 @@ export function ClinicWorkflowModals({
                             )}
                           </div>
                         ) : (
-                          filteredIcd10.items.map((item) => (
-                            <button
-                              key={item.code}
-                              type="button"
-                              onClick={() => {
-                                setIcd10Code(item.code.slice(0, MAX_ICD10_CODE_LENGTH));
-                                setIcd10Name(item.name.slice(0, MAX_ICD10_NAME_LENGTH));
-                                if (!doctorDiagnosis.trim()) {
-                                  setDoctorDiagnosis(item.name);
-                                }
-                                setShowIcdPicker(false);
-                              }}
-                              className="w-full px-3 py-2 text-left hover:bg-teal-50 flex items-center justify-between gap-2 text-xs transition-colors"
-                            >
-                              <span className="truncate text-slate-800">
-                                <strong className="font-mono text-teal-800 mr-1.5">
-                                  {item.code}
-                                </strong>
-                                {item.name}
-                              </span>
-                              <span className="text-[11px] text-slate-400 shrink-0">
-                                {item.category}
-                              </span>
-                            </button>
-                          ))
+                          icd10Items.map((item) => {
+                            const isFav = favoriteCodeSet.has(item.code.toUpperCase());
+                            return (
+                              <div
+                                key={item.code}
+                                className="flex items-stretch hover:bg-teal-50/70 transition-colors"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectIcd10Item(item)}
+                                  className="flex-1 min-w-0 px-3 py-2 text-left flex items-start justify-between gap-2 text-xs"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="text-slate-800 font-medium truncate">
+                                      <strong className="font-mono text-teal-800 mr-1.5">
+                                        {item.code}
+                                      </strong>
+                                      {item.name}
+                                    </div>
+                                    {item.displayEn && item.displayEn !== item.name && (
+                                      <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                                        {item.displayEn}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <span className="text-[11px] text-slate-400 shrink-0 pt-0.5">
+                                    {item.category}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={isFav ? `Hapus ${item.code} dari favorit` : `Tandai ${item.code} sebagai favorit`}
+                                  onClick={() => toggleFavorite(item)}
+                                  className="px-2.5 text-slate-300 hover:text-amber-500 flex items-center justify-center shrink-0"
+                                >
+                                  <Star
+                                    className={`w-3.5 h-3.5 ${
+                                      isFav ? 'text-amber-500 fill-amber-400' : ''
+                                    }`}
+                                  />
+                                </button>
+                              </div>
+                            );
+                          })
                         )}
                       </div>
                     </div>
@@ -1376,6 +1566,8 @@ export function ClinicWorkflowModals({
                           {
                             icd10Code,
                             icd10Name,
+                            icd10DisplayEn,
+                            secondaryDiagnoses,
                             doctorDiagnosis,
                             medicalAction,
                             prescription,
@@ -1414,6 +1606,8 @@ export function ClinicWorkflowModals({
                             {
                               icd10Code,
                               icd10Name,
+                              icd10DisplayEn,
+                              secondaryDiagnoses,
                               doctorDiagnosis,
                               medicalAction,
                               prescription,
@@ -1453,6 +1647,8 @@ export function ClinicWorkflowModals({
                           {
                             icd10Code,
                             icd10Name,
+                            icd10DisplayEn,
+                            secondaryDiagnoses,
                             doctorDiagnosis,
                             medicalAction,
                             prescription,

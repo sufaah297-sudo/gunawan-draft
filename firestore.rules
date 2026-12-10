@@ -66,15 +66,15 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isOwnerEmail() || (hasStaffDoc() && getStaffRole() == 'admin');
+      return getStaffRole() == 'admin';
     }
 
     function isStaff() {
-      return isOwnerEmail() || (hasStaffDoc() && getStaffRole() in ['admin', 'suster', 'dokter', 'apoteker']);
+      return getStaffRole() in ['admin', 'suster', 'dokter', 'apoteker'];
     }
 
     function isClinicalStaff() {
-      return isOwnerEmail() || (hasStaffDoc() && getStaffRole() in ['admin', 'suster', 'dokter']);
+      return getStaffRole() in ['admin', 'suster', 'dokter'];
     }
 
     function isPancengVillage(village) {
@@ -241,7 +241,12 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    function isValidRegistrationSchema(data) {
+    function isValidRmOptional(data) {
+      return !('rmNumber' in data) ||
+        (data.rmNumber is string && data.rmNumber.size() <= 12 && data.rmNumber.matches('^(RM-[0-9]{4,8})?$'));
+    }
+
+    function isValidRegistrationCore(data) {
       return data.keys().hasAll([
           'sessionDate',
           'queueNumber',
@@ -276,6 +281,8 @@ service cloud.firestore {
           'examinedAt',
           'icd10Code',
           'icd10Name',
+          'icd10DisplayEn',
+          'secondaryDiagnoses',
           'doctorDiagnosis',
           'doctorName',
           'doctorUid',
@@ -303,15 +310,16 @@ service cloud.firestore {
         ]) &&
         isValidDateId(data.sessionDate) &&
         data.queueNumber is int && data.queueNumber >= 1 && data.queueNumber <= 1000 &&
-        (!('rmNumber' in data) || (data.rmNumber is string && data.rmNumber.size() <= 12 && data.rmNumber.matches('^(RM-[0-9]{4,8})?$'))) &&
-        (!('phone' in data) || isValidPhoneId(data.phone)) &&
         data.patientName is string && data.patientName.size() >= 2 && data.patientName.size() <= 80 &&
-        (!('gender' in data) || isValidGender(data.gender)) &&
         isPancengVillage(data.village) &&
         data.complaint is string && data.complaint.size() >= 3 && data.complaint.size() <= 300 &&
-        (!('anamnesis' in data) || (data.anamnesis is string && data.anamnesis.size() <= 600)) &&
         isValidWorkflowStatus(data.status) &&
-        (!('ticketCode' in data) || (data.ticketCode is string && data.ticketCode.size() >= 4 && data.ticketCode.size() <= 8 && data.ticketCode.matches('^[A-Z0-9]+$'))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNurseFields(data) {
+      return (!('anamnesis' in data) || (data.anamnesis is string && data.anamnesis.size() <= 600)) &&
         (!('bloodPressure' in data) || (data.bloodPressure is string && data.bloodPressure.size() <= 30)) &&
         (!('bodyTemperature' in data) || (data.bodyTemperature is string && data.bodyTemperature.size() <= 20)) &&
         (!('bloodSugar' in data) || (data.bloodSugar is string && data.bloodSugar.size() <= 30)) &&
@@ -321,9 +329,32 @@ service cloud.firestore {
         (!('weightKg' in data) || (data.weightKg is string && data.weightKg.size() <= 10)) &&
         (!('heightCm' in data) || (data.heightCm is string && data.heightCm.size() <= 10)) &&
         (!('examinationNote' in data) || (data.examinationNote is string && data.examinationNote.size() <= 500)) &&
-        (!('examinedAt' in data) || data.examinedAt is timestamp) &&
-        (!('icd10Code' in data) || (data.icd10Code is string && data.icd10Code.size() <= 15)) &&
+        (!('examinedAt' in data) || data.examinedAt is timestamp);
+    }
+
+    function isValidSecondaryDiagnosisItem(item) {
+      return item is map &&
+        item.keys().hasAll(['code', 'name']) &&
+        item.keys().hasOnly(['code', 'name', 'displayEn']) &&
+        item.code is string && item.code.size() >= 1 && item.code.size() <= 15 &&
+        item.name is string && item.name.size() >= 1 && item.name.size() <= 150 &&
+        (!('displayEn' in item) || (item.displayEn is string && item.displayEn.size() <= 180));
+    }
+
+    function isValidSecondaryDiagnosesList(items) {
+      return items is list && items.size() >= 0 && items.size() <= 5 &&
+        (items.size() < 1 || isValidSecondaryDiagnosisItem(items[0])) &&
+        (items.size() < 2 || isValidSecondaryDiagnosisItem(items[1])) &&
+        (items.size() < 3 || isValidSecondaryDiagnosisItem(items[2])) &&
+        (items.size() < 4 || isValidSecondaryDiagnosisItem(items[3])) &&
+        (items.size() < 5 || isValidSecondaryDiagnosisItem(items[4]));
+    }
+
+    function isValidDoctorFields(data) {
+      return (!('icd10Code' in data) || (data.icd10Code is string && data.icd10Code.size() <= 15)) &&
         (!('icd10Name' in data) || (data.icd10Name is string && data.icd10Name.size() <= 150)) &&
+        (!('icd10DisplayEn' in data) || (data.icd10DisplayEn is string && data.icd10DisplayEn.size() <= 180)) &&
+        (!('secondaryDiagnoses' in data) || isValidSecondaryDiagnosesList(data.secondaryDiagnoses)) &&
         (!('doctorDiagnosis' in data) || (data.doctorDiagnosis is string && data.doctorDiagnosis.size() <= 500)) &&
         (!('doctorName' in data) || (data.doctorName is string && data.doctorName.size() <= 80)) &&
         (!('doctorUid' in data) || (data.doctorUid is string && data.doctorUid.size() <= 128)) &&
@@ -331,23 +362,39 @@ service cloud.firestore {
         (!('medicalAction' in data) || (data.medicalAction is string && data.medicalAction.size() <= 300)) &&
         (!('prescription' in data) || (data.prescription is string && data.prescription.size() <= 600)) &&
         (!('followUpNote' in data) || (data.followUpNote is string && data.followUpNote.size() <= 400)) &&
-        (!('doctorExaminedAt' in data) || data.doctorExaminedAt is timestamp) &&
-        (!('totalPayment' in data) || (data.totalPayment is int && data.totalPayment >= 0 && data.totalPayment <= 100000000)) &&
+        (!('doctorExaminedAt' in data) || data.doctorExaminedAt is timestamp);
+    }
+
+    function isValidPharmacyFields(data) {
+      return (!('totalPayment' in data) || ((data.totalPayment is int || data.totalPayment is float) && data.totalPayment >= 0 && data.totalPayment <= 100000000)) &&
         (!('paymentStatus' in data) || (data.paymentStatus is string && data.paymentStatus in ['unpaid', 'paid'])) &&
         (!('pharmacyNote' in data) || (data.pharmacyNote is string && data.pharmacyNote.size() <= 400)) &&
-        (!('dispensedAt' in data) || data.dispensedAt is timestamp) &&
-        (!('satusehatStatus' in data) || (data.satusehatStatus is string && data.satusehatStatus in ['pending', 'synced', 'error'])) &&
+        (!('dispensedAt' in data) || data.dispensedAt is timestamp);
+    }
+
+    function isValidSatusehatFields(data) {
+      return (!('satusehatStatus' in data) || (data.satusehatStatus is string && data.satusehatStatus in ['pending', 'synced', 'error'])) &&
         (!('satusehatMode' in data) || (data.satusehatMode is string && data.satusehatMode in ['sandbox', 'production'])) &&
         (!('satusehatEncounterId' in data) || (data.satusehatEncounterId is string && data.satusehatEncounterId.size() <= 64)) &&
         (!('satusehatConditionId' in data) || (data.satusehatConditionId is string && data.satusehatConditionId.size() <= 64)) &&
         (!('satusehatIhsNumber' in data) || (data.satusehatIhsNumber is string && data.satusehatIhsNumber.size() <= 40)) &&
-        (!('satusehatSyncedAt' in data) || data.satusehatSyncedAt is timestamp) &&
+        (!('satusehatSyncedAt' in data) || data.satusehatSyncedAt is timestamp);
+    }
+
+    function isValidRegistrationSchema(data) {
+      return isValidRegistrationCore(data) &&
+        isValidRmOptional(data) &&
+        (!('phone' in data) || isValidPhoneId(data.phone)) &&
+        (!('gender' in data) || isValidGender(data.gender)) &&
+        (!('ticketCode' in data) || data.ticketCode == '' || (data.ticketCode is string && data.ticketCode.size() >= 4 && data.ticketCode.size() <= 8 && data.ticketCode.matches('^[A-Z0-9]+$'))) &&
+        isValidNurseFields(data) &&
+        isValidDoctorFields(data) &&
+        isValidPharmacyFields(data) &&
+        isValidSatusehatFields(data) &&
         (!('isLocked' in data) || data.isLocked is bool) &&
         (!('lockedAt' in data) || data.lockedAt is timestamp) &&
         (!('lockedByUid' in data) || (data.lockedByUid is string && data.lockedByUid.size() <= 128)) &&
-        (!('lockedByName' in data) || (data.lockedByName is string && data.lockedByName.size() <= 80)) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
+        (!('lockedByName' in data) || (data.lockedByName is string && data.lockedByName.size() <= 80));
     }
 
     function isValidPublicQueueSchema(data) {
@@ -574,10 +621,12 @@ service cloud.firestore {
 
       allow update: if isValidDateId(sessionDate) &&
         isValidSessionSchema(incoming()) &&
-        incoming().sessionDate == existing().sessionDate &&
+        incoming().sessionDate == sessionDate &&
         incoming().updatedAt == request.time && (
           isStaff() || (
+            ('isOpen' in existing()) &&
             existing().isOpen == true &&
+            ('lastQueueNumber' in existing()) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['lastQueueNumber', 'updatedAt']) &&
             incoming().lastQueueNumber == existing().lastQueueNumber + 1 &&
             existsAfter(/databases/$(database)/documents/registrations/$(sessionDate + '_' + string(incoming().lastQueueNumber)))
@@ -689,6 +738,181 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidPhoneId(phone);
     }
 
+    function isAllowedRegistrationRoleUpdate() {
+      return (
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'satusehatStatus',
+          'satusehatMode',
+          'satusehatEncounterId',
+          'satusehatConditionId',
+          'satusehatIhsNumber',
+          'satusehatSyncedAt',
+          'updatedAt'
+        ]) &&
+        incoming().status == existing().status &&
+        isClinicalStaff() &&
+        isValidSatusehatFields(incoming())
+      ) || (
+        (!('isLocked' in existing()) || existing().isLocked != true) &&
+        (
+          !('isLocked' in incoming()) ||
+          incoming().isLocked == null ||
+          incoming().isLocked == false || (
+            incoming().isLocked == true &&
+            incoming().lockedAt == request.time &&
+            incoming().lockedByUid == request.auth.uid &&
+            incoming().lockedByName is string &&
+            incoming().lockedByName.size() >= 1 &&
+            incoming().lockedByName.size() <= 80
+          )
+        ) && (
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'isLocked',
+              'lockedAt',
+              'lockedByUid',
+              'lockedByName',
+              'updatedAt'
+            ]) &&
+            ('isLocked' in incoming()) &&
+            incoming().isLocked == true &&
+            incoming().status == existing().status &&
+            isClinicalStaff()
+          ) || (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'rmNumber',
+              'anamnesis',
+              'bloodPressure',
+              'bodyTemperature',
+              'bloodSugar',
+              'heartRate',
+              'respiratoryRate',
+              'spo2',
+              'weightKg',
+              'heightCm',
+              'examinationNote',
+              'examinedAt',
+              'icd10Code',
+              'icd10Name',
+              'icd10DisplayEn',
+              'secondaryDiagnoses',
+              'doctorDiagnosis',
+              'doctorName',
+              'doctorUid',
+              'doctorSip',
+              'medicalAction',
+              'prescription',
+              'followUpNote',
+              'doctorExaminedAt',
+              'totalPayment',
+              'paymentStatus',
+              'pharmacyNote',
+              'dispensedAt',
+              'satusehatStatus',
+              'satusehatMode',
+              'satusehatEncounterId',
+              'satusehatConditionId',
+              'satusehatIhsNumber',
+              'satusehatSyncedAt',
+              'isLocked',
+              'lockedAt',
+              'lockedByUid',
+              'lockedByName',
+              'updatedAt'
+            ]) &&
+            (!incoming().diff(existing()).affectedKeys().hasAny(['rmNumber']) || isValidRmOptional(incoming())) &&
+            (!incoming().diff(existing()).affectedKeys().hasAny(['examinedAt', 'anamnesis', 'bloodPressure', 'bodyTemperature', 'bloodSugar', 'heartRate', 'respiratoryRate', 'spo2', 'weightKg', 'heightCm', 'examinationNote']) || isValidNurseFields(incoming())) &&
+            (!incoming().diff(existing()).affectedKeys().hasAny(['doctorExaminedAt', 'icd10Code', 'icd10Name', 'icd10DisplayEn', 'secondaryDiagnoses', 'doctorDiagnosis', 'doctorName', 'doctorUid', 'doctorSip', 'medicalAction', 'prescription', 'followUpNote']) || isValidDoctorFields(incoming())) &&
+            (!incoming().diff(existing()).affectedKeys().hasAny(['totalPayment', 'paymentStatus', 'pharmacyNote', 'dispensedAt']) || isValidPharmacyFields(incoming()))
+          ) || (
+            getStaffRole() == 'suster' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'rmNumber',
+              'anamnesis',
+              'bloodPressure',
+              'bodyTemperature',
+              'bloodSugar',
+              'heartRate',
+              'respiratoryRate',
+              'spo2',
+              'weightKg',
+              'heightCm',
+              'examinationNote',
+              'examinedAt',
+              'updatedAt'
+            ]) &&
+            incoming().status in ['waiting', 'in_nurse', 'ready_doctor', 'serving', 'skipped'] &&
+            (!incoming().diff(existing()).affectedKeys().hasAny(['rmNumber']) || isValidRmOptional(incoming())) &&
+            isValidNurseFields(incoming())
+          ) || (
+            getStaffRole() == 'dokter' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'rmNumber',
+              'anamnesis',
+              'bloodPressure',
+              'bodyTemperature',
+              'bloodSugar',
+              'heartRate',
+              'respiratoryRate',
+              'spo2',
+              'weightKg',
+              'heightCm',
+              'examinationNote',
+              'examinedAt',
+              'icd10Code',
+              'icd10Name',
+              'icd10DisplayEn',
+              'secondaryDiagnoses',
+              'doctorDiagnosis',
+              'doctorName',
+              'doctorUid',
+              'doctorSip',
+              'medicalAction',
+              'prescription',
+              'followUpNote',
+              'doctorExaminedAt',
+              'satusehatStatus',
+              'satusehatMode',
+              'satusehatEncounterId',
+              'satusehatConditionId',
+              'satusehatIhsNumber',
+              'satusehatSyncedAt',
+              'isLocked',
+              'lockedAt',
+              'lockedByUid',
+              'lockedByName',
+              'updatedAt'
+            ]) &&
+            (incoming().status == existing().status || incoming().status in ['ready_doctor', 'serving', 'ready_pharmacy', 'served', 'skipped']) &&
+            (!incoming().diff(existing()).affectedKeys().hasAny(['rmNumber']) || isValidRmOptional(incoming())) &&
+            (!incoming().diff(existing()).affectedKeys().hasAny(['examinedAt', 'anamnesis', 'bloodPressure', 'bodyTemperature', 'bloodSugar', 'heartRate', 'respiratoryRate', 'spo2', 'weightKg', 'heightCm', 'examinationNote']) || isValidNurseFields(incoming())) &&
+            isValidDoctorFields(incoming())
+          ) || (
+            getStaffRole() == 'apoteker' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'totalPayment',
+              'paymentStatus',
+              'pharmacyNote',
+              'dispensedAt',
+              'isLocked',
+              'lockedAt',
+              'lockedByUid',
+              'lockedByName',
+              'updatedAt'
+            ]) &&
+            incoming().status in ['ready_pharmacy', 'in_pharmacy', 'served', 'skipped'] &&
+            (!('isLocked' in incoming()) || incoming().isLocked == null || incoming().isLocked == false || incoming().status == 'served') &&
+            isValidPharmacyFields(incoming())
+          )
+        )
+      );
+    }
+
     // --- Collection: registrations (Full Visits & SOAP Records Isolated to Clinic Staff) ---
     match /registrations/{registrationId} {
       allow get: if isStaff() && isValidId(registrationId);
@@ -722,169 +946,14 @@ service cloud.firestore {
         )
       );
 
-      allow update: if isStaff() &&
+      allow update: if isSignedIn() &&
         isValidId(registrationId) &&
-        isValidRegistrationSchema(incoming()) &&
+        isValidRegistrationCore(incoming()) &&
         incoming().sessionDate == existing().sessionDate &&
         incoming().queueNumber == existing().queueNumber &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          (
-            isClinicalStaff() &&
-            incoming().status == existing().status &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'satusehatStatus',
-              'satusehatMode',
-              'satusehatEncounterId',
-              'satusehatConditionId',
-              'satusehatIhsNumber',
-              'satusehatSyncedAt',
-              'updatedAt'
-            ])
-          ) || (
-            (!('isLocked' in existing()) || existing().isLocked != true) &&
-            (
-              !('isLocked' in incoming()) ||
-              incoming().isLocked == false || (
-                incoming().isLocked == true &&
-                incoming().lockedAt == request.time &&
-                incoming().lockedByUid == request.auth.uid &&
-                incoming().lockedByName is string &&
-                incoming().lockedByName.size() >= 1 &&
-                incoming().lockedByName.size() <= 80
-              )
-            ) && (
-              (
-                isAdmin() &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status',
-                  'rmNumber',
-                  'anamnesis',
-                  'bloodPressure',
-                  'bodyTemperature',
-                  'bloodSugar',
-                  'heartRate',
-                  'respiratoryRate',
-                  'spo2',
-                  'weightKg',
-                  'heightCm',
-                  'examinationNote',
-                  'examinedAt',
-                  'icd10Code',
-                  'icd10Name',
-                  'doctorDiagnosis',
-                  'doctorName',
-                  'doctorUid',
-                  'doctorSip',
-                  'medicalAction',
-                  'prescription',
-                  'followUpNote',
-                  'doctorExaminedAt',
-                  'totalPayment',
-                  'paymentStatus',
-                  'pharmacyNote',
-                  'dispensedAt',
-                  'satusehatStatus',
-                  'satusehatMode',
-                  'satusehatEncounterId',
-                  'satusehatConditionId',
-                  'satusehatIhsNumber',
-                  'satusehatSyncedAt',
-                  'isLocked',
-                  'lockedAt',
-                  'lockedByUid',
-                  'lockedByName',
-                  'updatedAt'
-                ])
-              ) || (
-                getStaffRole() == 'suster' &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status',
-                  'rmNumber',
-                  'anamnesis',
-                  'bloodPressure',
-                  'bodyTemperature',
-                  'bloodSugar',
-                  'heartRate',
-                  'respiratoryRate',
-                  'spo2',
-                  'weightKg',
-                  'heightCm',
-                  'examinationNote',
-                  'examinedAt',
-                  'updatedAt'
-                ]) &&
-                incoming().status in ['waiting', 'in_nurse', 'ready_doctor', 'serving', 'skipped']
-              ) || (
-                getStaffRole() == 'dokter' &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status',
-                  'rmNumber',
-                  'anamnesis',
-                  'bloodPressure',
-                  'bodyTemperature',
-                  'bloodSugar',
-                  'heartRate',
-                  'respiratoryRate',
-                  'spo2',
-                  'weightKg',
-                  'heightCm',
-                  'examinationNote',
-                  'examinedAt',
-                  'icd10Code',
-                  'icd10Name',
-                  'doctorDiagnosis',
-                  'doctorName',
-                  'doctorUid',
-                  'doctorSip',
-                  'medicalAction',
-                  'prescription',
-                  'followUpNote',
-                  'doctorExaminedAt',
-                  'satusehatStatus',
-                  'satusehatMode',
-                  'satusehatEncounterId',
-                  'satusehatConditionId',
-                  'satusehatIhsNumber',
-                  'satusehatSyncedAt',
-                  'isLocked',
-                  'lockedAt',
-                  'lockedByUid',
-                  'lockedByName',
-                  'updatedAt'
-                ]) &&
-                incoming().status in ['ready_doctor', 'serving', 'ready_pharmacy', 'served', 'skipped']
-              ) || (
-                isClinicalStaff() &&
-                incoming().status == existing().status &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'isLocked',
-                  'lockedAt',
-                  'lockedByUid',
-                  'lockedByName',
-                  'updatedAt'
-                ]) &&
-                incoming().isLocked == true
-              ) || (
-                getStaffRole() == 'apoteker' &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status',
-                  'totalPayment',
-                  'paymentStatus',
-                  'pharmacyNote',
-                  'dispensedAt',
-                  'isLocked',
-                  'lockedAt',
-                  'lockedByUid',
-                  'lockedByName',
-                  'updatedAt'
-                ]) &&
-                incoming().status in ['ready_pharmacy', 'in_pharmacy', 'served', 'skipped'] &&
-                (!('isLocked' in incoming()) || incoming().isLocked == false || incoming().status == 'served')
-              )
-            )
-          )
-        );
+        incoming().updatedAt == request.time &&
+        isAllowedRegistrationRoleUpdate();
 
       allow delete: if isAdmin() && isValidId(registrationId);
     }

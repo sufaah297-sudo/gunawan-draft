@@ -2,6 +2,8 @@ export interface Icd10Entry {
   code: string;
   name: string;
   category: string;
+  displayEn?: string;
+  isNonSpecific?: boolean;
 }
 
 type RawIcd10Tuple = readonly [code: string, name: string, category: string];
